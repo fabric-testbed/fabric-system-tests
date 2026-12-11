@@ -30,7 +30,7 @@ from tests.base_test import BaseTest
 class PoaSliceTest(BaseTest):
     """
     Operations on a provisioned VM which the control framework carries out through the aggregate
-    (POA): CPU and NUMA information, an OpenStack reboot, CPU pinning, NUMA tuning and a PCI rescan.
+    (POA): CPU and NUMA information, an OpenStack reboot, CPU pinning and NUMA tuning.
     """
     def setUp(self):
         self.prefix = "POA"
@@ -90,9 +90,9 @@ class PoaSliceTest(BaseTest):
         node.numa_tune()
         self.wait_for_ssh(node)
 
-        # Rescan the PCI bus for the NIC
-        node.rescan_pci(component_name='nic1')
+        # The NIC is still attached after the reboot and the pinning. No PCI rescan: the orchestrator allows it
+        # only for projects with the Component.FPGA permission, as it is meant for reprogrammed FPGAs
         stdout, stderr = node.execute("sudo dnf install -y -q pciutils && lspci | grep -i mellanox", quiet=True)
-        self.assertIn("ConnectX-6", stdout, f"NIC not in lspci after the rescan: {stdout} {stderr}")
+        self.assertIn("ConnectX-6", stdout, f"NIC not in lspci after the reboot and pinning: {stdout} {stderr}")
 
         self._slice.delete()
