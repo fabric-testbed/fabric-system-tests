@@ -39,6 +39,10 @@ class L3VpnSliceTest(BaseTest):
         iface1 = node1.add_component(model='NIC_Basic', name='nic1').get_interfaces()[0]
         node2 = self._slice.add_node(name='Node2', site=site2)
         iface2 = node2.add_component(model='NIC_Basic', name='nic1').get_interfaces()[0]
+        # The network AM configures each L3VPN interface's gateway on its site's switch from this subnet,
+        # and rejects an interface without one
+        iface1.set_subnet(ipv4_subnet='192.168.10.1/24')
+        iface2.set_subnet(ipv4_subnet='192.168.20.1/24')
 
         self._slice.add_l3network(name='net1', interfaces=[iface1, iface2], type='L3VPN')
 
