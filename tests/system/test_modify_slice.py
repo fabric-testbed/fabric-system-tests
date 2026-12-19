@@ -34,7 +34,12 @@ class ModifySliceTest(BaseTest):
         super(ModifySliceTest, self).setUp()
 
     def test_slice(self):
-        [site1, site2, site3] = self._fablib.get_random_sites(count=3)
+        # Three sites where there are, two otherwise (Node3 then shares the second site).
+        # get_random_sites pads with None when fewer sites are available.
+        sites = [s for s in self._fablib.get_random_sites(count=3) if s]
+        self.assertGreaterEqual(len(sites), 2, f"Need at least two sites, found {sites}")
+        site1, site2 = sites[0], sites[1]
+        site3 = sites[2] if len(sites) > 2 else site2
 
         print(f"Sites: {site1}, {site2}, {site3}")
 

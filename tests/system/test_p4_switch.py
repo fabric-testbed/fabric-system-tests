@@ -22,34 +22,24 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 # Author: Komal Thareja (kthare10@renci.org)
-import os
-import socket
-import time
 from ipaddress import IPv4Network, IPv4Address
 
 from tests.base_test import BaseTest
-from fabrictestbed_extensions.fablib.fablib import FablibManager as fablib_manager
 
 
 class P4SwitchSliceTest(BaseTest):
     def setUp(self):
         self.prefix = "P4Switch"
-        time_stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        host = socket.gethostname()
-        slice_name = f"ST-Slice-{self.prefix}-{time_stamp}-{host}"
-        fabric_rc_location = os.getenv("FABRIC_RC_LOCATION")
-        self._fablib = fablib_manager(fabric_rc=fabric_rc_location)
-        self._slice = self._fablib.new_slice(name=slice_name)
         super(P4SwitchSliceTest, self).setUp()
 
-    def p4_slice(self):
+    def test_slice(self):
         p4_column_name = 'p4-switch_available'
 
         # Find a site which has a P4 Switch available
         [site2] = self._fablib.get_random_sites(count=1, filter_function=lambda x: x[p4_column_name] > 0)
 
         # Choose another random site other than P4 site to host the VMs
-        site1 = self._fablib.get_random_site(avoid=[site2])
+        site1 = self._fablib.get_random_site(avoid=[site2] + list(self._fablib.get_avoid()))
 
         print(f"Sites chosen for hosting VMs: {site1} P4: {site2}")
 
@@ -97,5 +87,5 @@ class P4SwitchSliceTest(BaseTest):
 
 
 if __name__ == '__main__':
-    obj = P4SwitchSliceTest()
-    obj.p4_slice()
+    import unittest
+    unittest.main()

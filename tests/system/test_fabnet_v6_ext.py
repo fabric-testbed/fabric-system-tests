@@ -55,9 +55,10 @@ class FabNetv6ExtSliceTest(BaseTest):
         node1_nic_name = 'nic1'
         node2_nic_name = 'nic2'
 
-        # External network to connect to
-        # Example subnet to Caltech Host is used here
-        external_network_subnet = '2605:d9c0:2:10::2:210/64'
+        # External host to reach, and its subnet: the route to the subnet goes over the IPv6Ext network
+        # Caltech host
+        external_host = '2605:d9c0:2:10::2:210'
+        external_network_subnet = f'{external_host}/64'
 
         # Node1
         node1 = self._slice.add_node(name=node1_name, site=site1)
@@ -144,12 +145,15 @@ class FabNetv6ExtSliceTest(BaseTest):
 
         # VERIFICATION
         # Verify external connectivity
-        stdout, stderr = node1.execute(f'sudo ping -c 5 -I {_safe_devname(node1_iface.get_device_name())} bing.com')
-        self.assertTrue("5 packets transmitted, 5 received" in stdout)
+        # Over IPv6, to the host the route above was added for, from each node through its own interface
+        stdout, stderr = node1.execute(
+            f'sudo ping -6 -c 5 -I {_safe_devname(node1_iface.get_device_name())} {_validate_ip(external_host)}')
+        self.assertTrue("5 packets transmitted, 5 received" in stdout, f"Node1 ping failed: {stdout} {stderr}")
         self.assertEqual("", stderr, "ping failed")
 
-        stdout, stderr = node1.execute(f'sudo ping -c 5 -I {_safe_devname(node2_iface.get_device_name())} bing.com')
-        self.assertTrue("5 packets transmitted, 5 received" in stdout)
+        stdout, stderr = node2.execute(
+            f'sudo ping -6 -c 5 -I {_safe_devname(node2_iface.get_device_name())} {_validate_ip(external_host)}')
+        self.assertTrue("5 packets transmitted, 5 received" in stdout, f"Node2 ping failed: {stdout} {stderr}")
         self.assertEqual("", stderr, "ping failed")
         # VERIFICATION
 

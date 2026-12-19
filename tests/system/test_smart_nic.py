@@ -32,7 +32,8 @@ class SmartNicSliceTest(BaseTest):
         super(SmartNicSliceTest, self).setUp()
 
     def test_slice(self):
-        site = self._fablib.get_random_site(filter_function=lambda x: x['nic_connectx_5_available'] > 0)
+        # The Smart NIC requested below is a ConnectX-6
+        site = self._fablib.get_random_site(filter_function=lambda x: x['nic_connectx_6_available'] > 0)
         print(f"site: {site}")
 
         node_name = 'Node1'
@@ -40,7 +41,7 @@ class SmartNicSliceTest(BaseTest):
         # Add node
         node = self._slice.add_node(name=node_name, site=site)
 
-        # Add an NVME Drive
+        # Add a shared NIC (a virtual function) and a ConnectX-6 Smart NIC (a dual-port card)
         node.add_component(model='NIC_Basic', name='nic1')
         node.add_component(model='NIC_ConnectX_6', name='nic2')
 
@@ -58,12 +59,16 @@ class SmartNicSliceTest(BaseTest):
         cmd = "sudo dnf install -y -q pciutils && lspci | grep -i ConnectX"
         stdout, stderr = node.execute(cmd)
 
-        if "ConnectX-6" not in stdout or "ConnectX-5" not in stdout:
-            raise Exception(f"Smart NIC not detected in lspci")
+        mellanox = [line for line in stdout.splitlines() if "Mellanox Technologies" in line]
 
-        # Should see 4 entries: 2 cards × 2 ports
-        nic_count = stdout.count("Ethernet controller: Mellanox Technologies")
-        if nic_count < 2:
-            raise Exception(f"Expected >=2 NIC entries, found {nic_count}")
+        # The Smart NIC is passed through whole: one physical function per port. The shared NIC is a
+        # virtual function, whose model depends on the site (ConnectX-5 or ConnectX-6), so it is not
+        # used to look for the Smart NIC.
+        smart_nic_ports = [line for line in mellanox if "ConnectX-6" in line and "Virtual Function" not in line]
+        self.assertGreaterEqual(len(smart_nic_ports), 2,
+                                f"ConnectX-6 Smart NIC: expected 2 ports in lspci, found: {mellanox}")
+
+        shared_nic = [line for line in mellanox if "Virtual Function" in line]
+        self.assertGreaterEqual(len(shared_nic), 1, f"Shared NIC virtual function not found in lspci: {mellanox}")
 
         self._slice.delete()
