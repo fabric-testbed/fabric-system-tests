@@ -70,6 +70,12 @@ class AdvanceReservationSliceTest(BaseTest):
             if state in states:
                 return state
             time.sleep(interval)
+        # Poll once more past the deadline: if the client was paused (e.g. a laptop sleeping through the
+        # wait), the last state seen can be long stale and the slice may well be in the expected state.
+        self._slice.update()
+        state = self._slice.get_state()
+        if state in states:
+            return state
         self.fail(f"Slice still {state} after {timeout}s, expected one of {states}")
 
     def test_slice(self):
