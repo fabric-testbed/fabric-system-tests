@@ -113,9 +113,11 @@ class HostPinnedGpuNicSliceTest(BaseTest):
             nic_bdfs = as_set(bdfs[f'{node.get_name()}-nic1'])
             self.assertFalse(gpu_bdfs & nic_bdfs, f"{node.get_name()} GPU and NIC share a PCI address: {bdfs}")
 
-            stdout, stderr = node.execute("lspci -nn | grep -iE 'nvidia|mellanox'", quiet=True)
-            self.assertRegex(stdout, r'(?i)nvidia', f"GPU not visible in {node.get_name()}: {stdout} {stderr}")
-            self.assertRegex(stdout, r'(?i)mellanox', f"NIC not visible in {node.get_name()}: {stdout} {stderr}")
+            # PCI vendor ids from sysfs rather than lspci, which not every image ships:
+            # 0x10de is NVIDIA, 0x15b3 is Mellanox
+            stdout, stderr = node.execute("cat /sys/bus/pci/devices/*/vendor | sort -u", quiet=True)
+            self.assertIn("0x10de", stdout, f"GPU not visible in {node.get_name()}: {stdout} {stderr}")
+            self.assertIn("0x15b3", stdout, f"NIC not visible in {node.get_name()}: {stdout} {stderr}")
 
         self.check_ping(node1=nodes[0], node2=nodes[1], network_name=network_name)
 
