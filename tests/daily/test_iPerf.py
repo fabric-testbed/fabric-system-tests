@@ -48,7 +48,7 @@ RUN_TIME = 10
 MIN_GBPS = float(os.getenv('IPERF_MIN_GBPS', '0'))
 # Worker pairs tested per run (two slices each). The pairs rotate daily so the
 # whole testbed is covered over several runs; 0 pairs every worker in one run.
-MAX_PAIRS = int(os.getenv('IPERF_MAX_PAIRS', '8'))
+MAX_PAIRS = int(os.getenv('IPERF_MAX_PAIRS', '16'))
 
 PACKET_LOSS_RE = re.compile(r'(\d+(?:\.\d+)?)% packet loss')
 

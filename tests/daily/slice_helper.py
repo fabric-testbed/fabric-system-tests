@@ -24,6 +24,7 @@
 # Author: Komal Thareja (kthare10@renci.org)
 import json
 import os
+import random
 import re
 import time
 import traceback
@@ -121,7 +122,8 @@ def select_daily_pairs(workers, max_pairs, day=None):
 
     Each day takes the next window of 2 * max_pairs workers from the
     round-robin order, so every worker is exercised over
-    ceil(workers / (2 * max_pairs)) days. The rotation is keyed to the UTC
+    ceil(workers / (2 * max_pairs)) days; partners within the window are
+    shuffled per day so the site-to-site paths tested vary over time. The rotation is keyed to the UTC
     day and keeps no state, because Jenkins wipes the workspace before each
     build. max_pairs <= 0 pairs every worker, as the old full sweep did.
     """
@@ -134,14 +136,31 @@ def select_daily_pairs(workers, max_pairs, day=None):
     start = (day * want) % len(ordered)
     window = [ordered[(start + i) % len(ordered)] for i in range(want)]
 
-    pairs = []
+    # Shuffle partners with a day-seeded RNG. Pairing neighbours in the
+    # round-robin order, with a window that always moves by an even amount,
+    # gave every worker the same partner in every cycle, so only a handful
+    # of the site-to-site paths were ever tested. The seed keeps a given
+    # day's pairs reproducible.
     pool = list(window)
+    random.Random(day).shuffle(pool)
+
+    pairs = []
     while len(pool) >= 2:
         src = pool.pop(0)
-        # Prefer the next worker on another site; fall back to any worker
-        # only when the remaining pool is all one site.
+        # Prefer a partner on another site; fall back to any worker only
+        # when the remaining pool is all one site.
         idx = next((i for i, w in enumerate(pool) if w[0] != src[0]), 0)
         pairs.append((src, pool.pop(idx)))
+
+    # The greedy pass can strand a same-site pair at the end. Swap its
+    # destination with another pair's when that leaves both cross-site.
+    for i, (a, b) in enumerate(pairs):
+        if a[0] != b[0]:
+            continue
+        for j, (c, d) in enumerate(pairs):
+            if j != i and a[0] != d[0] and c[0] != b[0]:
+                pairs[i], pairs[j] = (a, d), (c, b)
+                break
     return pairs
 
 
