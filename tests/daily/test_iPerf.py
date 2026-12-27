@@ -89,6 +89,84 @@ def check_iperf(iperf_out, iperf_err):
     return "PASS", gbps
 
 
+def short_name(slice_name):
+    """iperf-star-w3.fabric-testbed.net-1798405337 -> star-w3"""
+    name = re.sub(r'^iperf-', '', slice_name)
+    name = re.sub(r'-\d+$', '', name)
+    return name.split('.')[0]
+
+
+def clip(text, width):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width - 3] + '...'
+
+
+def print_summary(results, failed_slices, usable_slices):
+    """Print a compact, scannable summary; the verdict lines come last.
+
+    The Jenkins Slack notification quotes the tail of the build log, so the
+    headline counts and the overall RESULT line are printed at the end.
+    """
+    bar = '=' * 100
+    failed_pairs = {k: r for k, r in results.items()
+                    if "FAIL" in r["ping"] or "FAIL" in r["iperf3"]}
+    ping_fail = sum(1 for r in results.values() if "FAIL" in r["ping"])
+    iperf_fail = sum(1 for r in results.values() if "FAIL" in r["iperf3"])
+    rates = sorted(r["iperf3_gbps"] for r in results.values()
+                   if r.get("iperf3_gbps") is not None and "FAIL" not in r["iperf3"])
+    covered = {r["src"] for r in results.values()} | {r["dst"] for r in results.values()}
+
+    print(f"\nTEST SUMMARY{bar}")
+
+    if results:
+        print("\nPAIR RESULTS (failures first, then slowest first)")
+        print(f"  {'SOURCE':<14} {'DEST':<14} {'PING':<6} {'GBPS':>7}  RESULT")
+        ordered = sorted(results.values(), key=lambda r: (
+            not ("FAIL" in r["ping"] or "FAIL" in r["iperf3"]),
+            r["iperf3_gbps"] if r.get("iperf3_gbps") is not None else -1))
+        for r in ordered:
+            ping = "PASS" if r["ping"] == "PASS" else "FAIL"
+            gbps = f"{r['iperf3_gbps']:.2f}" if r.get("iperf3_gbps") is not None else "-"
+            if ping == "PASS" and r["iperf3"] == "PASS":
+                verdict = "PASS"
+            else:
+                reasons = [x for x in (r["ping"], r["iperf3"]) if "FAIL" in x]
+                verdict = clip("; ".join(reasons), 70)
+            print(f"  {r['src']:<14} {r['dst']:<14} {ping:<6} {gbps:>7}  {verdict}")
+
+    if failed_slices:
+        print("\nFAILED SLICES (kept for inspection)")
+        for name, error in sorted(failed_slices.items()):
+            print(f"  {short_name(name):<14} {clip(error, 84)}")
+
+    total = usable_slices + len(failed_slices)
+    print(f"\n{bar}")
+    print(f"Slices    : {total} requested, {usable_slices} usable, {len(failed_slices)} failed")
+    print(f"Pairs     : {len(results)} tested, {len(results) - len(failed_pairs)} passed, "
+          f"{len(failed_pairs)} failed (ping {ping_fail}, iperf3 {iperf_fail})")
+    print(f"Coverage  : {len(covered)} of {usable_slices} usable workers exercised this run")
+    if rates:
+        median = rates[len(rates) // 2] if len(rates) % 2 else \
+            round((rates[len(rates) // 2 - 1] + rates[len(rates) // 2]) / 2, 3)
+        print(f"Throughput: min {rates[0]:.2f} / median {median:.2f} / max {rates[-1]:.2f} Gbps "
+              f"over {len(rates)} pair(s)")
+    else:
+        print("Throughput: no successful iperf3 runs")
+    if failed_pairs or failed_slices:
+        bits = []
+        if failed_pairs:
+            bits.append(f"{len(failed_pairs)} pair(s): " + ", ".join(
+                f"{r['src']}->{r['dst']}" for r in failed_pairs.values()))
+        if failed_slices:
+            bits.append(f"{len(failed_slices)} slice(s): " + ", ".join(
+                sorted(short_name(n) for n in failed_slices)))
+        print("RESULT    : FAIL - " + " | ".join(bits))
+    else:
+        print("RESULT    : PASS")
+    print(bar)
+    return failed_pairs
+
+
 @pytest.fixture(scope="module")
 def fablib():
     return get_fablib()
@@ -135,7 +213,8 @@ def test_site_worker_pair_ping_iperf(fablib):
 
         print(f"Testing {pair_key}...")
 
-        pair_result = {"ping": None, "iperf3": None, "iperf3_gbps": None}
+        pair_result = {"src": short_name(src), "dst": short_name(dst),
+                       "ping": None, "iperf3": None, "iperf3_gbps": None}
 
         # Ping test
         ping_cmd = f"ping -c 4 -W 1 {dst_ip}"
@@ -167,37 +246,10 @@ def test_site_worker_pair_ping_iperf(fablib):
     save_results_json(failed_slices, "slice_creation_failures.json")
 
     # Step 7: Summary and cleanup
-    print("TEST SUMMARY==========================================================================================")
-    if failed_slices:
-        print("\nFAILED - Slice Creation")
-        for s_name, error in failed_slices.items():
-            print(f" - {s_name}: {error}")
-    else:
-        print("\nPASS - Slice Creation")
-
-    ping_failures = {pair: r for pair, r in results.items() if "FAIL" in r["ping"]}
-    if ping_failures or len(ping_failures):
-        print("\nFAILED - Ping")
-        for k, v in ping_failures.items():
-            print(f"{k}: {v}")
-    else:
-        print("\nPASS - Ping")
-
-    iperf3_failures = {pair: r for pair, r in results.items() if "FAIL" in r["iperf3"]}
-    if iperf3_failures or len(iperf3_failures):
-        print("\nFAILED - iPerf3")
-        for k, v in iperf3_failures.items():
-            print(f"{k}: {v}")
-    else:
-        print("\nPASS - iPerf3")
-
-    failed = {pair: r for pair, r in results.items() if "FAIL" in r["ping"] or "FAIL" in r["iperf3"]}
+    failed = print_summary(results, failed_slices, usable_slices=len(slices))
     cleanup_slices(slices, slices_to_keep)
 
     assert not failed and not failed_slices, (
-        f"Some tests failed.\n"
-        f"Failed slice pairs: {', '.join(failed.keys()) if failed else 'None'}\n"
-        f"Failed to create slices: {', '.join(failed_slices.keys()) if failed_slices else 'None'}"
+        f"{len(failed)} pair(s) and {len(failed_slices)} slice(s) failed; "
+        f"see the TEST SUMMARY above"
     )
-    print("TEST SUMMARY==========================================================================================")
-
