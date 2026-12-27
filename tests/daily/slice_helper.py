@@ -24,11 +24,9 @@
 # Author: Komal Thareja (kthare10@renci.org)
 import json
 import os
-import random
 import re
 import time
 import traceback
-from itertools import combinations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from fabrictestbed_extensions.fablib.fablib import FablibManager
 from fabrictestbed_extensions.fablib.slice import Slice
@@ -81,13 +79,78 @@ def get_sites_with_workers(fablib):
     return [site for site in fablib.list_sites(output="list") if site.get("state") == "Active"]
 
 
-def create_slice(site, worker):
-    site_name = site["name"]
+def collect_workers(fablib, sites):
+    """Every active (site, worker) the test may use, honouring FABRIC_AVOID."""
+    workers = []
+    for site in sites:
+        if site.get("state") != "Active":
+            continue
+        if site.get("name") in avoid:
+            print(f"Skipping {site.get('name')}: listed in FABRIC_AVOID")
+            continue
+        # ResourcesV2: hosts are exposed via get_hosts_by_site() as
+        # {host_name: host_dict}
+        for h in fablib.get_resources().get_hosts_by_site(site["name"]).values():
+            if h.get("state") != "Active":
+                continue
+            workers.append((site["name"], h.get("name")))
+    return sorted(workers)
+
+
+def round_robin_by_site(workers):
+    """Order workers as site1-w1, site2-w1, ..., site1-w2, site2-w2, ...
+
+    Neighbours in this order sit on different sites, so pairing consecutive
+    entries yields cross-site pairs, and a window over it spreads across
+    many sites instead of exhausting one site's workers first.
+    """
+    by_site = {}
+    for site, host in sorted(workers):
+        by_site.setdefault(site, []).append((site, host))
+    ordered = []
+    depth = max((len(v) for v in by_site.values()), default=0)
+    for level in range(depth):
+        for site in sorted(by_site):
+            if level < len(by_site[site]):
+                ordered.append(by_site[site][level])
+    return ordered
+
+
+def select_daily_pairs(workers, max_pairs, day=None):
+    """Pick up to max_pairs disjoint cross-site worker pairs for today.
+
+    Each day takes the next window of 2 * max_pairs workers from the
+    round-robin order, so every worker is exercised over
+    ceil(workers / (2 * max_pairs)) days. The rotation is keyed to the UTC
+    day and keeps no state, because Jenkins wipes the workspace before each
+    build. max_pairs <= 0 pairs every worker, as the old full sweep did.
+    """
+    ordered = round_robin_by_site(workers)
+    if len(ordered) < 2:
+        return []
+    want = len(ordered) if max_pairs <= 0 else min(2 * max_pairs, len(ordered))
+    want -= want % 2
+    day = int(time.time() // 86400) if day is None else day
+    start = (day * want) % len(ordered)
+    window = [ordered[(start + i) % len(ordered)] for i in range(want)]
+
+    pairs = []
+    pool = list(window)
+    while len(pool) >= 2:
+        src = pool.pop(0)
+        # Prefer the next worker on another site; fall back to any worker
+        # only when the remaining pool is all one site.
+        idx = next((i for i, w in enumerate(pool) if w[0] != src[0]), 0)
+        pairs.append((src, pool.pop(idx)))
+    return pairs
+
+
+def create_slice(site_name, worker):
+    slice_name = f"{SLICE_PREFIX}-{worker}-{int(time.time())}"
     try:
         with fim_lock:
             fablib = get_fablib()
 
-            slice_name = f"{SLICE_PREFIX}-{worker}-{int(time.time())}"
             slice_obj = fablib.new_slice(name=slice_name)
             node = slice_obj.add_node(name="node", site=site_name, cores=4, ram=16, disk=100,
                                       image="docker_rocky_8",
@@ -101,7 +164,7 @@ def create_slice(site, worker):
                 slice_obj.validate()
             except Exception as e:
                 print(f"Validation failed for {slice_name}: {e}")
-                return f"{slice_name}", str(e)
+                return slice_name, str(e)
 
             print(f"Submitting slice {slice_name}")
             slice_obj.submit(wait=False)
@@ -109,48 +172,34 @@ def create_slice(site, worker):
     except Exception as e:
         print(f"Failed to create slice for {site_name}@{worker}: {e}")
         traceback.print_exc()
-        return f"{slice_name}", str(e)
+        return slice_name, str(e)
 
 
-def create_site_worker_slices(fablib, sites):
+def create_worker_slices(workers):
+    """Create one slice per (site, worker).
+
+    Returns (slices, failed_slices, worker_to_slice) where worker_to_slice
+    maps each (site, worker) to the slice name created for it.
+    """
     slices = {}
     failed_slices = {}
+    worker_to_slice = {}
 
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as executor:
-        futures = {}
-        for site in sites:
-            if site.get("state") != "Active":
-                continue
-            if site.get("name") in avoid:
-                print(f"Skipping {site.get('name')}: listed in FABRIC_AVOID")
-                continue
-            # ResourcesV2: hosts are exposed via get_hosts_by_site() as
-            # {host_name: host_dict}
-            for h in fablib.get_resources().get_hosts_by_site(site["name"]).values():
-                if h.get("state") != "Active":
-                    continue
-                f = executor.submit(create_slice, site, h.get("name"))
-                futures[f] = (site, h)
-
+        futures = {executor.submit(create_slice, site, host): (site, host)
+                   for site, host in workers}
         for future in as_completed(futures):
             site_worker = futures[future]
             try:
                 slice_name, slice_obj_or_error = future.result()
+                worker_to_slice[site_worker] = slice_name
                 if isinstance(slice_obj_or_error, Slice):
                     slices[slice_name] = slice_obj_or_error
                 else:
                     failed_slices[slice_name] = slice_obj_or_error
             except Exception as e:
                 print(f"Exception for {site_worker}: {e}")
-    return slices, failed_slices
-
-
-def get_site_pairs(slices):
-    all_pairs = list(combinations(slices.keys(), 2))
-    count = len(slices) // 2  # Automatically use half the number of slices
-    if count > len(all_pairs):
-        raise ValueError(f"Cannot select {count} unique pairs from only {len(all_pairs)} possible combinations.")
-    return random.sample(all_pairs, count)
+    return slices, failed_slices, worker_to_slice
 
 
 def collect_node_ips(slices):

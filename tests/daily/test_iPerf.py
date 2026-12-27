@@ -33,8 +33,9 @@ from tests.daily.slice_helper import (
     get_fablib,
     delete_existing_slices,
     get_sites_with_workers,
-    create_site_worker_slices,
-    get_site_pairs,
+    collect_workers,
+    select_daily_pairs,
+    create_worker_slices,
     collect_node_ips,
     run_remote_command,
     cleanup_slices,
@@ -45,6 +46,9 @@ RUN_TIME = 10
 # Minimum receiver throughput for an iperf3 run to count as a pass. The
 # default only rejects a run that moved no data; raise it to catch slow paths.
 MIN_GBPS = float(os.getenv('IPERF_MIN_GBPS', '0'))
+# Worker pairs tested per run (two slices each). The pairs rotate daily so the
+# whole testbed is covered over several runs; 0 pairs every worker in one run.
+MAX_PAIRS = int(os.getenv('IPERF_MAX_PAIRS', '8'))
 
 PACKET_LOSS_RE = re.compile(r'(\d+(?:\.\d+)?)% packet loss')
 
@@ -101,7 +105,7 @@ def clip(text, width):
     return text if len(text) <= width else text[:width - 3] + '...'
 
 
-def print_summary(results, failed_slices, usable_slices):
+def print_summary(results, failed_slices, usable_slices, planned_pairs=None, total_workers=None):
     """Print a compact, scannable summary; the verdict lines come last.
 
     The Jenkins Slack notification quotes the tail of the build log, so the
@@ -142,9 +146,11 @@ def print_summary(results, failed_slices, usable_slices):
     total = usable_slices + len(failed_slices)
     print(f"\n{bar}")
     print(f"Slices    : {total} requested, {usable_slices} usable, {len(failed_slices)} failed")
-    print(f"Pairs     : {len(results)} tested, {len(results) - len(failed_pairs)} passed, "
+    planned = f"{planned_pairs} planned, " if planned_pairs is not None else ""
+    print(f"Pairs     : {planned}{len(results)} tested, {len(results) - len(failed_pairs)} passed, "
           f"{len(failed_pairs)} failed (ping {ping_fail}, iperf3 {iperf_fail})")
-    print(f"Coverage  : {len(covered)} of {usable_slices} usable workers exercised this run")
+    pool = f" (testbed has {total_workers} eligible workers; pairs rotate daily)" if total_workers else ""
+    print(f"Coverage  : {len(covered)} of {usable_slices} usable workers exercised this run{pool}")
     if rates:
         median = rates[len(rates) // 2] if len(rates) % 2 else \
             round((rates[len(rates) // 2 - 1] + rates[len(rates) // 2]) / 2, 3)
@@ -178,11 +184,17 @@ def test_site_worker_pair_ping_iperf(fablib):
     # Step 1: Cleanup any old slices
     delete_existing_slices(fablib)
 
-    # Step 2: Discover all active sites and workers
-    sites = get_sites_with_workers(fablib)
+    # Step 2: Discover eligible workers and pick today's cross-site pairs
+    workers = collect_workers(fablib, get_sites_with_workers(fablib))
+    worker_pairs = select_daily_pairs(workers, MAX_PAIRS)
+    print(f"\nSelected {len(worker_pairs)} pair(s) from {len(workers)} eligible workers "
+          f"(IPERF_MAX_PAIRS={MAX_PAIRS}):")
+    for (src_site, src_host), (dst_site, dst_host) in worker_pairs:
+        print(f"  {src_host} ({src_site}) -> {dst_host} ({dst_site})")
 
-    # Step 3: Create slices for each (site, worker) pair
-    slices, failed_slices = create_site_worker_slices(fablib, sites)
+    # Step 3: Create slices only for the workers in today's pairs
+    chosen = [w for pair in worker_pairs for w in pair]
+    slices, failed_slices, worker_to_slice = create_worker_slices(chosen)
 
     # Step 4: Wait for all slices and configure them. A slice that never
     # became usable is a provisioning failure, not a network one, so it is
@@ -194,7 +206,8 @@ def test_site_worker_pair_ping_iperf(fablib):
 
     # Step 5: Collect IPs and define test pairs
     ip_map = collect_node_ips(slices)
-    pairs = get_site_pairs(slices)
+    pairs = [(worker_to_slice.get(a), worker_to_slice.get(b)) for a, b in worker_pairs]
+    pairs = [(a, b) for a, b in pairs if a in slices and b in slices]
 
     print("\nRunning ping and iperf3 tests across all slice pairs...")
     slices_to_keep = []
@@ -246,7 +259,8 @@ def test_site_worker_pair_ping_iperf(fablib):
     save_results_json(failed_slices, "slice_creation_failures.json")
 
     # Step 7: Summary and cleanup
-    failed = print_summary(results, failed_slices, usable_slices=len(slices))
+    failed = print_summary(results, failed_slices, usable_slices=len(slices),
+                           planned_pairs=len(worker_pairs), total_workers=len(workers))
     cleanup_slices(slices, slices_to_keep)
 
     assert not failed and not failed_slices, (
