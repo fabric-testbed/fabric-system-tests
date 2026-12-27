@@ -51,7 +51,8 @@ Both forms run from the repo root. Environment:
 
     FPGA_SCAN_SITES            space/comma separated sites, default all
     FPGA_SCAN_LAUNCH           TRUE to provision a probe VM per host, default FALSE
-    FPGA_SCAN_LAUNCH_MAX_HOSTS upper bound on probe VMs, default 1
+    FPGA_SCAN_LAUNCH_MAX_HOSTS upper bound on probe VMs, default 1; which
+                               available hosts are probed rotates by UTC day
     FPGA_SCAN_KEEP_FAILED      TRUE to keep a failed probe slice for inspection
     FPGA_SCAN_SUBMIT_TIMEOUT   seconds to wait for a probe slice, default 1800
     FPGA_SCAN_DELETE_RETRIES   delete attempts per slice, default 10
@@ -709,6 +710,24 @@ def test_fpga_inventory(fablib):
     assert records, 'no FPGA of any model is advertised anywhere in the resource graph'
 
 
+def rotate_launch_hosts(records, day=None):
+    """Order the available hosts so a daily run probes a different one each day.
+
+    The inventory is sorted by site, so taking the head of the list launched
+    on the same worker every run and never tested the others. Starting from
+    an offset keyed to the UTC day walks the list one host per day. It needs
+    no saved state, which matters because Jenkins wipes the workspace (and
+    any cache in it) before every build. If the available set changes the
+    walk shifts, but every available host still comes up over time.
+    """
+    if not records:
+        return records
+    ordered = sorted(records, key=lambda r: (r['site'], r['host'], r['model']))
+    day = int(time.time() // 86400) if day is None else day
+    start = day % len(ordered)
+    return ordered[start:] + ordered[:start]
+
+
 def test_fpga_vm_launch(fablib):
     if not LAUNCH_ENABLED:
         pytest.skip('FPGA VM launch probe is opt in; set FPGA_SCAN_LAUNCH=TRUE to run it')
@@ -716,7 +735,7 @@ def test_fpga_vm_launch(fablib):
     assert records, 'no worker has both a free FPGA and room for a minimal VM'
 
     results = {}
-    for record in records[:LAUNCH_MAX_HOSTS]:
+    for record in rotate_launch_hosts(records)[:LAUNCH_MAX_HOSTS]:
         results[record['host']] = launch_probe(fablib, record)
     save_results_json(results, LAUNCH_JSON)
 
