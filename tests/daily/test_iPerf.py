@@ -22,6 +22,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 # Author: Komal Thareja (kthare10@renci.org)
+import json
+import os
+import re
+
 import pytest
 from tests.utils import save_results_json, wait_and_configure_slices
 from tests.base_test import _validate_ip
@@ -38,6 +42,52 @@ from tests.daily.slice_helper import (
 
 DOCKER_IMAGE = 'pruth/fabric-multitool-rockylinux9:latest'
 RUN_TIME = 10
+# Minimum receiver throughput for an iperf3 run to count as a pass. The
+# default only rejects a run that moved no data; raise it to catch slow paths.
+MIN_GBPS = float(os.getenv('IPERF_MIN_GBPS', '0'))
+
+PACKET_LOSS_RE = re.compile(r'(\d+(?:\.\d+)?)% packet loss')
+
+
+def check_ping(ping_out, ping_err):
+    """PASS only on a measured 0% loss.
+
+    A plain substring test for "0% packet loss" also matches "100% packet
+    loss", which is how a dead path used to be reported as a pass.
+    """
+    match = PACKET_LOSS_RE.search(ping_out or '')
+    if match and float(match.group(1)) == 0:
+        return "PASS"
+    if match:
+        return f"FAIL: {match.group(1)}% packet loss"
+    lines = (ping_out or '').strip().splitlines()
+    return f"FAIL: {ping_err or (lines[-1] if lines else 'no ping output')}"
+
+
+def check_iperf(iperf_out, iperf_err):
+    """Parse iperf3 -J output; returns (verdict, receiver Gbps or None).
+
+    The old check only looked for the word "receiver", which iperf3 prints
+    even for a run that moved no data.
+    """
+    try:
+        report = json.loads(iperf_out)
+    except (TypeError, ValueError):
+        lines = (iperf_out or '').strip().splitlines()
+        return f"FAIL: {iperf_err or (lines[-1] if lines else 'no iperf3 output')}", None
+    if report.get('error'):
+        return f"FAIL: {report['error']}", None
+    try:
+        bps = float(report['end']['sum_received']['bits_per_second'])
+    except (KeyError, TypeError, ValueError):
+        return "FAIL: iperf3 report has no receiver summary", None
+    gbps = round(bps / 1e9, 3)
+    if bps <= 0:
+        return "FAIL: 0 bits/sec received", gbps
+    if gbps < MIN_GBPS:
+        return f"FAIL: {gbps} Gbps below minimum {MIN_GBPS} Gbps", gbps
+    return "PASS", gbps
+
 
 @pytest.fixture(scope="module")
 def fablib():
@@ -56,8 +106,13 @@ def test_site_worker_pair_ping_iperf(fablib):
     # Step 3: Create slices for each (site, worker) pair
     slices, failed_slices = create_site_worker_slices(fablib, sites)
 
-    # Step 4: Wait for all slices and configure them
-    wait_and_configure_slices(slices)
+    # Step 4: Wait for all slices and configure them. A slice that never
+    # became usable is a provisioning failure, not a network one, so it is
+    # reported with the creation failures and left out of the pairing. It is
+    # also not deleted, so it stays available for inspection.
+    for name, error in wait_and_configure_slices(slices).items():
+        failed_slices[name] = error
+        slices.pop(name, None)
 
     # Step 5: Collect IPs and define test pairs
     ip_map = collect_node_ips(slices)
@@ -70,9 +125,9 @@ def test_site_worker_pair_ping_iperf(fablib):
         if src == dst:
             continue  # Skip same-slice tests
 
-        slices[src].post_boot_config()
-        slices[dst].post_boot_config()
-
+        # post_boot_config() already ran once per slice in step 4. Calling it
+        # again here re-ran every post-boot task (upload, host_tune.sh,
+        # enable_docker.sh) twice per pair, which dominated the runtime.
         src_node = slices[src].get_node("node")
         dst_node = slices[dst].get_node("node")
         dst_ip = _validate_ip(ip_map[dst])
@@ -80,33 +135,26 @@ def test_site_worker_pair_ping_iperf(fablib):
 
         print(f"Testing {pair_key}...")
 
-        pair_result = {"ping": None, "iperf3": None}
+        pair_result = {"ping": None, "iperf3": None, "iperf3_gbps": None}
 
         # Ping test
         ping_cmd = f"ping -c 4 -W 1 {dst_ip}"
         ping_out, ping_err = run_remote_command(src_node, ping_cmd)
-        if "0% packet loss" in ping_out:
-            pair_result["ping"] = "PASS"
-        else:
-            pair_result["ping"] = f"FAIL: {ping_err or ping_out.strip().splitlines()[-1]}"
-            pair_result[slices[src].get_name()] = slices[src].get_slice_id()
-            pair_result[slices[dst].get_name()] = slices[dst].get_slice_id()
-            slices_to_keep.append(slices[src].get_slice_id())
-            slices_to_keep.append(slices[dst].get_slice_id())
+        pair_result["ping"] = check_ping(ping_out, ping_err)
 
         # Start iperf3 server on destination
         iperf_cmd_server = f"docker run -d --rm --network host {DOCKER_IMAGE} iperf3 -s -1 > /dev/null 2>&1"
         run_remote_command(dst_node, iperf_cmd_server)
 
-        # Run iperf3 client on source
+        # Run iperf3 client on source, JSON output so throughput can be parsed
         iperf_cmd_client = f"docker run --rm --network host {DOCKER_IMAGE} " \
-                           f"iperf3 -c {dst_ip} -P 4 -t {RUN_TIME} -i 10 -O 10"
+                           f"iperf3 -c {dst_ip} -P 4 -t {RUN_TIME} -O 10 -J"
         iperf_out, iperf_err = run_remote_command(src_node, iperf_cmd_client)
+        pair_result["iperf3"], pair_result["iperf3_gbps"] = check_iperf(iperf_out, iperf_err)
+        print(f"  ping: {pair_result['ping']} | iperf3: {pair_result['iperf3']} "
+              f"({pair_result['iperf3_gbps']} Gbps)")
 
-        if "receiver" in iperf_out:
-            pair_result["iperf3"] = "PASS"
-        else:
-            pair_result["iperf3"] = f"FAIL: {iperf_err or iperf_out.strip().splitlines()[-1]}"
+        if "FAIL" in pair_result["ping"] or "FAIL" in pair_result["iperf3"]:
             pair_result[slices[src].get_name()] = slices[src].get_slice_id()
             pair_result[slices[dst].get_name()] = slices[dst].get_slice_id()
             slices_to_keep.append(slices[src].get_slice_id())

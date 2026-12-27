@@ -22,8 +22,10 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 # Author: Komal Thareja (kthare10@renci.org)
+import json
 import os
 import random
+import re
 import time
 import traceback
 from itertools import combinations
@@ -37,9 +39,28 @@ SLICE_PREFIX = "iperf"
 DEFAULT_IMAGE = "default_ubuntu_22"
 NIC_MODEL = "NIC_Basic"
 MAX_PARALLEL = 4
-avoid = os.getenv('FABRIC_AVOID')
-if not avoid or len(avoid) == 0:
-    avoid = ["EDUKY"]
+
+
+def parse_avoid(raw):
+    """Turn FABRIC_AVOID into a set of site names.
+
+    Jenkins exports it as a JSON list ('["EDUKY"]') while base_test.py sets a
+    plain string ('EDUKY'), so accept both, plus comma/space separated lists.
+    """
+    if not raw or not raw.strip():
+        return {"EDUKY"}
+    try:
+        value = json.loads(raw)
+        if isinstance(value, str):
+            value = [value]
+        if isinstance(value, list):
+            return {str(v).strip() for v in value if str(v).strip()}
+    except ValueError:
+        pass
+    return {s for s in re.split(r"[\s,]+", raw) if s}
+
+
+avoid = parse_avoid(os.getenv('FABRIC_AVOID'))
 
 
 def get_fablib(fabric_rc=fabric_rc):
@@ -98,11 +119,10 @@ def create_site_worker_slices(fablib, sites):
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as executor:
         futures = {}
         for site in sites:
-            if site.get("name") == "EDUKY":
-                continue
             if site.get("state") != "Active":
                 continue
-            if site.get("state") in avoid:
+            if site.get("name") in avoid:
+                print(f"Skipping {site.get('name')}: listed in FABRIC_AVOID")
                 continue
             # ResourcesV2: hosts are exposed via get_hosts_by_site() as
             # {host_name: host_dict}
