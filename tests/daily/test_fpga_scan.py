@@ -633,6 +633,7 @@ def launch_probe(fablib, record):
     slice_name = f"ST-Slice-FpgaScan-{short_host}-{int(time.time())}"
     slice_obj = None
     placed = False
+    passed = False
     try:
         with fim_lock:
             slice_obj = fablib.new_slice(name=slice_name)
@@ -670,6 +671,16 @@ def launch_probe(fablib, record):
               f"binds_with={shell['binds_with'] or 'none'}")
         if shell['shell_note']:
             print(f"[{short_host}] note: {shell['shell_note']}")
+        # A VM that boots without the card on its PCI bus is not a usable FPGA
+        # VM: the component was allocated but passthrough did not deliver it.
+        # Reporting that as PASS made a card nobody can use look healthy.
+        if not card['accelerators']:
+            return {'state': False, 'launched': True,
+                    'error': f"VM launched but no accelerator PCI function is visible "
+                             f"({card.get('rescan', '')})",
+                    'slice_id': slice_id(slice_obj, slice_name),
+                    'shell': shell, 'card': card}
+        passed = True
         return {'state': True, 'launched': True, 'error': '',
                 'slice_id': slice_id(slice_obj, slice_name),
                 'shell': shell, 'card': card}
@@ -681,7 +692,7 @@ def launch_probe(fablib, record):
                 'slice_id': slice_id(slice_obj, slice_name) if slice_obj else slice_name,
                 'shell': {}, 'card': {}}
     finally:
-        delete_probe_slice(slice_obj, slice_name, placed)
+        delete_probe_slice(slice_obj, slice_name, passed)
 
 
 @pytest.fixture(scope="module")
